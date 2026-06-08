@@ -120,6 +120,8 @@ CONF_RESET_DB = "reset_db"
 DEFAULT_SYNC_INTERVAL = 12 * 60  # default sync interval in minutes
 CONF_SYNC_INTERVAL = "sync_interval"
 CONF_DELETED_PROVIDERS = "deleted_providers"
+CONF_SEARCH_PROVIDER_TIMEOUT = "search_provider_timeout"
+DEFAULT_SEARCH_PROVIDER_TIMEOUT: Final[int] = 8
 DB_SCHEMA_VERSION: Final[int] = 41
 # tracks longer that this will not be included in radio mode
 RADIO_TRACK_MAX_DURATION_SECS: Final[int] = 20 * 60
@@ -179,6 +181,19 @@ class MusicController(CoreController):
                 description="This will issue a full reset of the library "
                 "database and trigger a full sync. Only use this option as a last resort "
                 "if you are seeing issues with the library database.",
+                category="generic",
+                advanced=True,
+            ),
+            ConfigEntry(
+                key=CONF_SEARCH_PROVIDER_TIMEOUT,
+                type=ConfigEntryType.INTEGER,
+                range=(1, 60),
+                default_value=DEFAULT_SEARCH_PROVIDER_TIMEOUT,
+                label="Search timeout per provider",
+                description="Maximum number of seconds to wait for a single music "
+                "provider during a global (online) search. A provider that takes "
+                "longer is skipped for that search, so one slow provider can not block "
+                "the results from all the others.",
                 category="generic",
                 advanced=True,
             ),
@@ -410,8 +425,17 @@ class MusicController(CoreController):
                 for item in items
                 for prov_mapping in cast("MediaItemType", item).provider_mappings
             }
-            # include results from library + all (unique) music providers
-            results_per_provider += await asyncio.gather(
+            # include results from library + all (unique) music providers.
+            # each provider search is bounded by a timeout and isolated with
+            # return_exceptions, so a single slow or failing provider can not
+            # block (or crash) the entire search - the other providers' results
+            # are still returned.
+            search_timeout = self.mass.config.get_raw_core_config_value(
+                self.domain,
+                CONF_SEARCH_PROVIDER_TIMEOUT,
+                DEFAULT_SEARCH_PROVIDER_TIMEOUT,
+            )
+            provider_results = await asyncio.gather(
                 *[
                     self._search_provider(
                         search_query,
@@ -419,10 +443,19 @@ class MusicController(CoreController):
                         media_types,
                         limit=limit,
                         skip_item_ids=all_prov_item_ids,
+                        timeout=search_timeout,
                     )
                     for provider_instance in search_providers
                 ],
+                return_exceptions=True,
             )
+            for provider_result in provider_results:
+                if isinstance(provider_result, SearchResults):
+                    results_per_provider.append(provider_result)
+                elif isinstance(provider_result, BaseException):
+                    self.logger.warning(
+                        "A provider failed to return search results: %s", provider_result
+                    )
         # return result from all providers while keeping index
         # so the result is sorted as each provider delivered
         result = SearchResults(
@@ -496,6 +529,7 @@ class MusicController(CoreController):
         media_types: list[MediaType],
         limit: int = 10,
         skip_item_ids: set[tuple[MediaType, str, str]] | None = None,
+        timeout: float | None = None,
     ) -> SearchResults:
         """Perform search on given provider.
 
@@ -504,6 +538,7 @@ class MusicController(CoreController):
                                                to perform the search on.
         :param media_types: A list of media_types to include.
         :param limit: number of items to return in the search (per type).
+        :param timeout: max seconds to wait for the provider (None = no limit).
         """
         prov = self.mass.get_provider(provider_instance_id_or_domain, provider_type=MusicProvider)
         if not prov:
@@ -514,11 +549,19 @@ class MusicController(CoreController):
         # create safe search string
         search_query = search_query.replace("/", " ").replace("'", "")
         try:
-            prov_search_results = await prov.search(
-                search_query,
-                media_types,
-                limit,
+            prov_search_results = await asyncio.wait_for(
+                prov.search(
+                    search_query,
+                    media_types,
+                    limit,
+                ),
+                timeout,
             )
+        except TimeoutError:
+            self.logger.warning(
+                "Search on provider %s timed out after %s seconds", prov.name, timeout
+            )
+            return SearchResults()
         except MusicAssistantError as err:
             self.logger.warning("Search on provider %s failed: %s", prov.name, err)
             raise MusicAssistantError(f"Search failed due to an error on {prov.name}") from err
