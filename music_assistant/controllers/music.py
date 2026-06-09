@@ -7,7 +7,7 @@ import logging
 import os
 import random
 import shutil
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Sequence
 from contextlib import suppress
 from copy import deepcopy
 from datetime import datetime
@@ -369,41 +369,8 @@ class MusicController(CoreController):
         if not media_types:
             media_types = MediaType.ALL
         # Check if the search query is a streaming provider public shareable URL
-        try:
-            media_type, provider_instance_id_or_domain, item_id = await parse_uri(
-                search_query, validate_id=True
-            )
-        except InvalidProviderURI:
-            pass
-        except InvalidProviderID as err:
-            self.logger.warning("%s", str(err))
-            return SearchResults()
-        else:
-            # handle special case of direct shareable url search
-            if provider_instance_id_or_domain in PROVIDERS_WITH_SHAREABLE_URLS:
-                try:
-                    item = await self.get_item(
-                        media_type=media_type,
-                        item_id=item_id,
-                        provider_instance_id_or_domain=provider_instance_id_or_domain,
-                    )
-                except MusicAssistantError as err:
-                    self.logger.warning("%s", str(err))
-                    return SearchResults()
-                else:
-                    if media_type == MediaType.ARTIST:
-                        return SearchResults(artists=[cast("Artist", item)])
-                    if media_type == MediaType.ALBUM:
-                        return SearchResults(albums=[cast("Album", item)])
-                    if media_type == MediaType.TRACK:
-                        return SearchResults(tracks=[cast("Track", item)])
-                    if media_type == MediaType.PLAYLIST:
-                        return SearchResults(playlists=[cast("Playlist", item)])
-                    if media_type == MediaType.AUDIOBOOK:
-                        return SearchResults(audiobooks=[cast("Audiobook", item)])
-                    if media_type == MediaType.PODCAST:
-                        return SearchResults(podcasts=[cast("Podcast", item)])
-                    return SearchResults()
+        if (shareable := await self._shareable_url_lookup(search_query)) is not None:
+            return shareable
         # handle normal global search by querying all providers
         results_per_provider: list[SearchResults] = []
         # always first search the library
@@ -521,6 +488,257 @@ class MusicController(CoreController):
             category=CACHE_CATEGORY_SEARCH_RESULTS,
         )
         return result
+
+    @api_command("music/search_stream", partial_per_yield=True)
+    async def search_stream(
+        self,
+        search_query: str,
+        media_types: list[MediaType] = MediaType.ALL,
+        limit: int = 25,
+        library_only: bool = False,
+    ) -> AsyncGenerator[SearchResults]:
+        """Perform a streaming global search, yielding per-provider results as they finish.
+
+        The library :class:`SearchResults` is yielded first (so the UI can render
+        local hits immediately), then one :class:`SearchResults` per music/plugin
+        provider in the order each provider's search completes (via
+        :func:`asyncio.as_completed`). A provider that times out yields an empty
+        :class:`SearchResults` but does not block the others - the same isolation
+        guarantees as :meth:`search` apply (exceptions per provider are logged and
+        skipped, never aborting the stream).
+
+        Wire shape: each yielded :class:`SearchResults` becomes its own
+        ``partial=True`` frame (see ``@api_command(..., partial_per_yield=True)``),
+        terminated by a ``partial=False`` frame with an empty list. On cache hit,
+        the cached merged :class:`SearchResults` is yielded as a single chunk -
+        consumers must therefore treat each chunk as an independent partial-merge.
+
+        Shares the cache key namespace with :meth:`search`: a hit by either
+        entrypoint warms the other, and the cache write at the tail of a cold
+        stream is the same merged+sorted :class:`SearchResults` :meth:`search`
+        would have produced.
+
+        :param search_query: Search query.
+        :param media_types: A list of media_types to include.
+        :param limit: number of items to return in the search (per type).
+        :param library_only: when True, only the library chunk is yielded.
+        """
+        # build the same provider list and cache key as search() so both
+        # entrypoints share a single cache namespace
+        plugin_search_providers = [
+            p.instance_id
+            for p in self.mass.get_providers_supporting_feature(
+                ProviderFeature.SEARCH,
+                priority=(ProviderType.PLUGIN,),
+            )
+        ]
+        search_providers = sorted(self.get_unique_providers() + plugin_search_providers)
+        cache_provider_key = "library" if library_only else ",".join(search_providers)
+        cache_key = (
+            f"{search_query}"
+            f"{'-'.join(sorted([mt.value for mt in media_types]))}"
+            f"-{limit}-{library_only}-{cache_provider_key}"
+        )
+        if cache := await self.mass.cache.get(
+            key=cache_key,
+            provider=self.domain,
+            category=CACHE_CATEGORY_SEARCH_RESULTS,
+            base_class=SearchResults,
+        ):
+            # cache hit: replay as a single chunk
+            yield cast("SearchResults", cache)
+            return
+        if not media_types:
+            media_types = MediaType.ALL
+        # shareable-URL short-circuit (mirrors search()): yield exactly one chunk
+        if (shareable := await self._shareable_url_lookup(search_query)) is not None:
+            yield shareable
+            return
+        # accumulator for the final cache write - mirrors search()'s merge step
+        results_per_provider: list[SearchResults] = []
+        # always yield the library chunk first
+        library_results = await self.search_library(search_query, media_types, limit=limit)
+        results_per_provider.append(library_results)
+        yield library_results
+        if library_only:
+            # nothing more to fan out; merge + cache + done
+            await self._finalize_search_stream(search_query, results_per_provider, limit, cache_key)
+            return
+        # build the skip-set from the library chunk so providers' yielded chunks
+        # are pre-filtered against library duplicates. The set is immutable for
+        # the lifetime of this stream - no post-yield mutation, no dedup races.
+        all_prov_item_ids = {
+            (item.media_type, prov_mapping.provider_domain, prov_mapping.item_id)
+            for items in (
+                library_results.artists,
+                library_results.albums,
+                library_results.tracks,
+                library_results.playlists,
+                library_results.audiobooks,
+                library_results.podcasts,
+            )
+            for item in items
+            for prov_mapping in cast("MediaItemType", item).provider_mappings
+        }
+        search_timeout = self.mass.config.get_raw_core_config_value(
+            self.domain,
+            CONF_SEARCH_PROVIDER_TIMEOUT,
+            DEFAULT_SEARCH_PROVIDER_TIMEOUT,
+        )
+        # fan out with as_completed so the fastest provider's chunk yields first.
+        # _search_provider enforces the per-provider timeout (returns empty
+        # SearchResults on timeout); we catch Exception (mirroring search()'s
+        # gather(return_exceptions=True)) so a single failing provider can not
+        # abort the stream.
+        tasks: list[asyncio.Task[SearchResults]] = []
+        try:
+            tasks = [
+                asyncio.create_task(
+                    self._search_provider(
+                        search_query,
+                        provider_instance,
+                        media_types,
+                        limit=limit,
+                        skip_item_ids=all_prov_item_ids,
+                        timeout=search_timeout,
+                    ),
+                    name=f"search_stream:{provider_instance}",
+                )
+                for provider_instance in search_providers
+            ]
+            for coro in asyncio.as_completed(tasks):
+                try:
+                    provider_result = await coro
+                except Exception as err:
+                    # match search()'s gather(return_exceptions=True) semantics:
+                    # log and skip this provider, keep the stream going.
+                    self.logger.warning("A provider failed to return search results: %s", err)
+                    continue
+                results_per_provider.append(provider_result)
+                yield provider_result
+        finally:
+            # if the consumer disconnects mid-stream make sure pending provider
+            # tasks do not leak; await them so cancellation propagates cleanly.
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            if tasks:
+                with suppress(BaseException):
+                    await asyncio.gather(*tasks, return_exceptions=True)
+        await self._finalize_search_stream(search_query, results_per_provider, limit, cache_key)
+
+    async def _finalize_search_stream(
+        self,
+        search_query: str,
+        results_per_provider: list[SearchResults],
+        limit: int,
+        cache_key: str,
+    ) -> None:
+        """Merge per-provider :class:`SearchResults` and cache the result.
+
+        Kept in sync with the merge+sort+cache block at the tail of :meth:`search`
+        so both entrypoints write the same shape to the same cache key.
+        """
+        result = SearchResults(
+            artists=[
+                item
+                for sublist in zip_longest(*[x.artists for x in results_per_provider])
+                for item in sublist
+                if item is not None
+            ][:limit],
+            albums=[
+                item
+                for sublist in zip_longest(*[x.albums for x in results_per_provider])
+                for item in sublist
+                if item is not None
+            ][:limit],
+            tracks=[
+                item
+                for sublist in zip_longest(*[x.tracks for x in results_per_provider])
+                for item in sublist
+                if item is not None
+            ][:limit],
+            playlists=[
+                item
+                for sublist in zip_longest(*[x.playlists for x in results_per_provider])
+                for item in sublist
+                if item is not None
+            ][:limit],
+            radio=[
+                item
+                for sublist in zip_longest(*[x.radio for x in results_per_provider])
+                for item in sublist
+                if item is not None
+            ][:limit],
+            audiobooks=[
+                item
+                for sublist in zip_longest(*[x.audiobooks for x in results_per_provider])
+                for item in sublist
+                if item is not None
+            ][:limit],
+            podcasts=[
+                item
+                for sublist in zip_longest(*[x.podcasts for x in results_per_provider])
+                for item in sublist
+                if item is not None
+            ][:limit],
+        )
+        result.artists = self._sort_search_result(search_query, result.artists)
+        result.albums = self._sort_search_result(search_query, result.albums)
+        result.tracks = self._sort_search_result(search_query, result.tracks)
+        result.playlists = self._sort_search_result(search_query, result.playlists)
+        result.radio = self._sort_search_result(search_query, result.radio)
+        result.audiobooks = self._sort_search_result(search_query, result.audiobooks)
+        result.podcasts = self._sort_search_result(search_query, result.podcasts)
+        await self.mass.cache.set(
+            key=cache_key,
+            data=result.to_dict(),
+            expiration=600,
+            provider=self.domain,
+            category=CACHE_CATEGORY_SEARCH_RESULTS,
+        )
+
+    async def _shareable_url_lookup(self, search_query: str) -> SearchResults | None:
+        """Handle the special case of a direct streaming-provider shareable-URL search.
+
+        Returns a populated :class:`SearchResults` if ``search_query`` is a
+        recognised shareable URL, an empty :class:`SearchResults` if it is a
+        recognisable but malformed/unresolvable shareable URL, or ``None`` if it
+        should fall through to a normal global search.
+        """
+        try:
+            media_type, provider_instance_id_or_domain, item_id = await parse_uri(
+                search_query, validate_id=True
+            )
+        except InvalidProviderURI:
+            return None
+        except InvalidProviderID as err:
+            self.logger.warning("%s", str(err))
+            return SearchResults()
+        if provider_instance_id_or_domain not in PROVIDERS_WITH_SHAREABLE_URLS:
+            return None
+        try:
+            item = await self.get_item(
+                media_type=media_type,
+                item_id=item_id,
+                provider_instance_id_or_domain=provider_instance_id_or_domain,
+            )
+        except MusicAssistantError as err:
+            self.logger.warning("%s", str(err))
+            return SearchResults()
+        if media_type == MediaType.ARTIST:
+            return SearchResults(artists=[cast("Artist", item)])
+        if media_type == MediaType.ALBUM:
+            return SearchResults(albums=[cast("Album", item)])
+        if media_type == MediaType.TRACK:
+            return SearchResults(tracks=[cast("Track", item)])
+        if media_type == MediaType.PLAYLIST:
+            return SearchResults(playlists=[cast("Playlist", item)])
+        if media_type == MediaType.AUDIOBOOK:
+            return SearchResults(audiobooks=[cast("Audiobook", item)])
+        if media_type == MediaType.PODCAST:
+            return SearchResults(podcasts=[cast("Podcast", item)])
+        return SearchResults()
 
     async def _search_provider(
         self,

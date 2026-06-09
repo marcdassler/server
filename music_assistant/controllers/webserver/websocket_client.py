@@ -231,16 +231,29 @@ class WebsocketClientHandler:
             args = parse_arguments(handler.signature, handler.type_hints, msg.args)
             result: Any = handler.target(**args)
             if hasattr(result, "__anext__"):
-                # handle async generator (for really large listings)
-                items: list[Any] = []
-                async for item in result:
-                    items.append(item)
-                    if len(items) >= 500:
+                if handler.partial_per_yield:
+                    # streaming handler: flush every yield as its own partial frame
+                    # so the consumer can render progressively (e.g.
+                    # music/search/stream). The final partial=False message at the
+                    # end of this block carries an empty list and only serves as
+                    # the end-of-stream marker - all real data has already shipped.
+                    async for item in result:
                         await self._send_message(
-                            SuccessResultMessage(msg.message_id, items, partial=True)
+                            SuccessResultMessage(msg.message_id, [item], partial=True)
                         )
-                        items = []
-                result = items
+                    result = []
+                else:
+                    # handle async generator (for really large listings):
+                    # batch yields into 500-item chunks
+                    items: list[Any] = []
+                    async for item in result:
+                        items.append(item)
+                        if len(items) >= 500:
+                            await self._send_message(
+                                SuccessResultMessage(msg.message_id, items, partial=True)
+                            )
+                            items = []
+                    result = items
             elif inspect.iscoroutine(result):
                 result = await result
             await self._send_message(SuccessResultMessage(msg.message_id, result))

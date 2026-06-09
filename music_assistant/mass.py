@@ -658,6 +658,7 @@ class MusicAssistant:
         authenticated: bool = True,
         required_role: str | None = None,
         alias: bool = False,
+        partial_per_yield: bool = False,
     ) -> Callable[[], None]:
         """Dynamically register a command on the API.
 
@@ -668,6 +669,9 @@ class MusicAssistant:
             None means any authenticated user.
         :param alias: Whether this is an alias for backward compatibility (default: False).
             Aliases are not shown in API documentation but remain functional.
+        :param partial_per_yield: When True and the handler is an async generator,
+            each yielded value is flushed to the client as its own partial frame
+            instead of being batched into 500-item chunks. See ``api_command``.
 
         Returns handle to unregister.
         """
@@ -675,7 +679,7 @@ class MusicAssistant:
             msg = f"Command {command} is already registered"
             raise RuntimeError(msg)
         self.command_handlers[command] = APICommandHandler.parse(
-            command, handler, authenticated, required_role, alias
+            command, handler, authenticated, required_role, alias, partial_per_yield
         )
 
         def unregister() -> None:
@@ -848,7 +852,14 @@ class MusicAssistant:
                     # method is decorated with our api decorator
                     authenticated = getattr(obj, "api_authenticated", True)
                     required_role = getattr(obj, "api_required_role", None)
-                    self.register_api_command(obj.api_cmd, obj, authenticated, required_role)
+                    partial_per_yield = getattr(obj, "api_partial_per_yield", False)
+                    self.register_api_command(
+                        obj.api_cmd,
+                        obj,
+                        authenticated,
+                        required_role,
+                        partial_per_yield=partial_per_yield,
+                    )
 
     async def _load_builtin_providers(self) -> None:
         """

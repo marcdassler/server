@@ -278,6 +278,11 @@ class APICommandHandler:
     authenticated: bool = True
     required_role: str | None = None  # "admin" or "user" or None
     alias: bool = False  # If True, this is an alias for backward compatibility
+    # When True (and the target is an async generator) each yielded value is
+    # flushed to the websocket client as its own partial frame instead of being
+    # buffered into 500-item chunks. Used by streaming endpoints whose units are
+    # individually interesting (e.g. progressive search results).
+    partial_per_yield: bool = False
 
     @classmethod
     def parse(
@@ -287,6 +292,7 @@ class APICommandHandler:
         authenticated: bool = True,
         required_role: str | None = None,
         alias: bool = False,
+        partial_per_yield: bool = False,
     ) -> APICommandHandler:
         """Parse APICommandHandler by providing a function.
 
@@ -358,23 +364,33 @@ class APICommandHandler:
             authenticated=authenticated,
             required_role=required_role,
             alias=alias,
+            partial_per_yield=partial_per_yield,
         )
 
 
 def api_command(
-    command: str, authenticated: bool = True, required_role: str | None = None
+    command: str,
+    authenticated: bool = True,
+    required_role: str | None = None,
+    partial_per_yield: bool = False,
 ) -> Callable[[_F], _F]:
     """Decorate a function as API route/command.
 
     :param command: The command name/path.
     :param authenticated: Whether authentication is required (default: True).
     :param required_role: Required user role ("admin" or "user"), None means any authenticated user.
+    :param partial_per_yield: When True and the decorated function is an async generator,
+        each yielded value is flushed to the websocket client as its own ``partial=True``
+        frame instead of being buffered into 500-item chunks (the default for large
+        listings). Use this for streaming endpoints whose units are individually
+        interesting, e.g. progressive search results.
     """
 
     def decorate(func: _F) -> _F:
         func.api_cmd = command  # type: ignore[attr-defined]
         func.api_authenticated = authenticated  # type: ignore[attr-defined]
         func.api_required_role = required_role  # type: ignore[attr-defined]
+        func.api_partial_per_yield = partial_per_yield  # type: ignore[attr-defined]
         return func
 
     return decorate
